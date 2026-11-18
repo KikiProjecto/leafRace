@@ -4,7 +4,7 @@
 //! bundle third-party audio files. The generated loop uses a light four-chord
 //! progression, soft plucks, bass, and restrained percussion.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bevy::audio::{
     AddAudioSource, AudioSink, AudioSinkPlayback, ChannelCount, Decodable, PlaybackSettings,
@@ -18,6 +18,7 @@ use crate::screens::{FrontEnd, Page};
 
 const SAMPLE_RATE_HZ: u32 = 44_100;
 const SAMPLE_RATE: f32 = SAMPLE_RATE_HZ as f32;
+const MAX_CUE_VOICES: usize = 12;
 const TAU: f32 = std::f32::consts::TAU;
 
 /// User-facing software mixer. Values use a perceptual squared curve.
@@ -85,6 +86,7 @@ impl AudioSettings {
 /// Gameplay events that should be audible. UI and game systems can write this
 /// message instead of knowing how sounds are generated or mixed.
 #[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub enum AudioCue {
     MenuMove,
     MenuConfirm,
@@ -99,6 +101,22 @@ pub enum AudioCue {
     RaceFinished,
 }
 
+impl AudioCue {
+    const PATTERNS: [Pattern; 11] = [
+        Pattern::MenuMove,
+        Pattern::Confirm,
+        Pattern::Boost,
+        Pattern::Guard,
+        Pattern::Bolt,
+        Pattern::Mine,
+        Pattern::Pulse,
+        Pattern::Impact,
+        Pattern::Checkpoint,
+        Pattern::Lap,
+        Pattern::Finish,
+    ];
+}
+
 pub struct LeafAudioPlugin;
 
 impl Plugin for LeafAudioPlugin {
@@ -108,22 +126,46 @@ impl Plugin for LeafAudioPlugin {
         // Headless test apps may use MinimalPlugins without an audio device.
         // Keep message writers usable there without registering audio systems.
         if app.is_plugin_added::<bevy::audio::AudioPlugin>() {
-            app.add_audio_source::<SynthAudio>()
-                .add_systems(Startup, start_music)
-                .add_systems(Update, (play_cues, update_mix));
+            app.add_audio_source::<PcmAudio>()
+                .add_systems(Startup, prepare_audio)
+                .add_systems(Update, (play_cues, update_mix).chain());
         }
     }
 }
 
 #[derive(Asset, TypePath)]
-struct SynthAudio {
-    pattern: Pattern,
-    seed: u32,
+struct PcmAudio {
+    samples: Arc<[f32]>,
+    looping: bool,
 }
 
-impl SynthAudio {
-    fn new(pattern: Pattern, seed: u32) -> Self {
-        Self { pattern, seed }
+impl PcmAudio {
+    fn render(pattern: Pattern) -> Self {
+        let duration = pattern.duration();
+        let beat_seconds = match pattern {
+            Pattern::RaceMusic => 60.0 / 116.0,
+            Pattern::ResultsMusic => 60.0 / 96.0,
+            _ => 60.0 / 92.0,
+        };
+        let frames = (duration.unwrap_or(16.0 * beat_seconds) * SAMPLE_RATE).round() as usize;
+        let fade_frames = SAMPLE_RATE * 0.008;
+        let samples = (0..frames)
+            .map(|frame| {
+                let seconds = frame as f32 / SAMPLE_RATE;
+                let sample = if duration.is_some() {
+                    cue_sample(pattern, seconds, 7)
+                } else {
+                    music_sample(pattern, seconds, beat_seconds)
+                };
+                // A short fade joins the loop edges and prevents clicks at cue boundaries.
+                let edge = frame.min(frames - 1 - frame) as f32;
+                sample.clamp(-0.85, 0.85) * (edge / fade_frames).min(1.0)
+            })
+            .collect();
+        Self {
+            samples,
+            looping: duration.is_none(),
+        }
     }
 }
 
@@ -164,57 +206,28 @@ impl Pattern {
     }
 }
 
-struct SynthDecoder {
-    pattern: Pattern,
-    seed: u32,
-    position: u64,
-    sample_rate: SampleRate,
-    duration_samples: Option<u64>,
+struct PcmDecoder {
+    samples: Arc<[f32]>,
+    looping: bool,
+    position: usize,
 }
 
-impl SynthDecoder {
-    fn new(pattern: Pattern, seed: u32) -> Self {
-        let sample_rate =
-            SampleRate::new(SAMPLE_RATE_HZ).expect("the fixed audio sample rate is supported");
-        let duration_samples = pattern
-            .duration()
-            .map(|seconds| (seconds * SAMPLE_RATE) as u64);
-        Self {
-            pattern,
-            seed,
-            position: 0,
-            sample_rate,
-            duration_samples,
-        }
-    }
-}
-
-impl Iterator for SynthDecoder {
+impl Iterator for PcmDecoder {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self
-            .duration_samples
-            .is_some_and(|duration| self.position >= duration)
-        {
-            return None;
-        }
-        let seconds = self.position as f32 / SAMPLE_RATE;
-        let sample = match self.pattern {
-            Pattern::MenuMusic | Pattern::RaceMusic | Pattern::ResultsMusic => {
-                music_sample(self.pattern, seconds)
-            }
-            _ => cue_sample(self.pattern, seconds, self.seed),
-        };
+        let sample = *self.samples.get(self.position)?;
         self.position += 1;
-        Some(sample.clamp(-0.85, 0.85))
+        if self.looping && self.position == self.samples.len() {
+            self.position = 0;
+        }
+        Some(sample)
     }
 }
 
-impl Source for SynthDecoder {
+impl Source for PcmDecoder {
     fn current_span_len(&self) -> Option<usize> {
-        self.duration_samples
-            .map(|duration| duration.saturating_sub(self.position) as usize)
+        (!self.looping).then(|| self.samples.len() - self.position)
     }
 
     fn channels(&self) -> ChannelCount {
@@ -222,20 +235,24 @@ impl Source for SynthDecoder {
     }
 
     fn sample_rate(&self) -> SampleRate {
-        self.sample_rate
+        SampleRate::new(SAMPLE_RATE_HZ).expect("the fixed audio sample rate is supported")
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        self.duration_samples
-            .map(|samples| Duration::from_secs_f32(samples as f32 / SAMPLE_RATE))
+        (!self.looping)
+            .then(|| Duration::from_secs_f64(self.samples.len() as f64 / f64::from(SAMPLE_RATE_HZ)))
     }
 }
 
-impl Decodable for SynthAudio {
-    type Decoder = SynthDecoder;
+impl Decodable for PcmAudio {
+    type Decoder = PcmDecoder;
 
     fn decoder(&self) -> Self::Decoder {
-        SynthDecoder::new(self.pattern, self.seed)
+        PcmDecoder {
+            samples: self.samples.clone(),
+            looping: self.looping,
+            position: 0,
+        }
     }
 }
 
@@ -244,7 +261,6 @@ struct MusicTrack(Pattern);
 
 #[derive(Component)]
 struct MixRoute {
-    music: bool,
     base_gain: f32,
     current_gain: f32,
 }
@@ -260,20 +276,34 @@ type AudioMixQuery<'w, 's> = Query<
     ),
 >;
 
-fn start_music(mut commands: Commands, mut audio: ResMut<Assets<SynthAudio>>) {
+#[derive(Resource)]
+struct CueBank {
+    clips: [Handle<PcmAudio>; AudioCue::PATTERNS.len()],
+}
+
+#[derive(Component)]
+struct CueVoice {
+    expires: Duration,
+}
+
+fn prepare_audio(mut commands: Commands, mut audio: ResMut<Assets<PcmAudio>>) {
+    commands.insert_resource(CueBank {
+        clips: AudioCue::PATTERNS.map(|pattern| audio.add(PcmAudio::render(pattern))),
+    });
     for (pattern, name) in [
         (Pattern::MenuMusic, "Canopy lobby music"),
         (Pattern::RaceMusic, "Canopy race music"),
         (Pattern::ResultsMusic, "Canopy results music"),
     ] {
-        let handle = audio.add(SynthAudio::new(pattern, 0));
+        let handle = audio.add(PcmAudio::render(pattern));
         commands.spawn((
             Name::new(name),
             AudioPlayer(handle),
-            PlaybackSettings::LOOP.with_volume(Volume::Linear(0.0)),
+            // The decoder wraps a finite buffer itself. Rodio's repeat adapter
+            // would keep buffering an endless source as the song plays.
+            PlaybackSettings::ONCE.paused().with_volume(Volume::SILENT),
             MusicTrack(pattern),
             MixRoute {
-                music: true,
                 base_gain: 0.30,
                 current_gain: 0.0,
             },
@@ -284,35 +314,44 @@ fn start_music(mut commands: Commands, mut audio: ResMut<Assets<SynthAudio>>) {
 fn play_cues(
     mut commands: Commands,
     mut cues: MessageReader<AudioCue>,
-    mut audio: ResMut<Assets<SynthAudio>>,
-    mut next_seed: Local<u32>,
+    bank: Res<CueBank>,
+    settings: Res<AudioSettings>,
+    time: Res<Time<Real>>,
+    voices: Query<(Entity, &CueVoice)>,
 ) {
-    for cue in cues.read().take(8) {
-        let pattern = match cue {
-            AudioCue::MenuMove => Pattern::MenuMove,
-            AudioCue::MenuConfirm => Pattern::Confirm,
-            AudioCue::Boost => Pattern::Boost,
-            AudioCue::Guard => Pattern::Guard,
-            AudioCue::AcornBolt => Pattern::Bolt,
-            AudioCue::ThornMine => Pattern::Mine,
-            AudioCue::PollenPulse => Pattern::Pulse,
-            AudioCue::HazardHit => Pattern::Impact,
-            AudioCue::Checkpoint => Pattern::Checkpoint,
-            AudioCue::LapPassed => Pattern::Lap,
-            AudioCue::RaceFinished => Pattern::Finish,
-        };
-        *next_seed = next_seed.wrapping_add(1);
-        let handle = audio.add(SynthAudio::new(pattern, *next_seed));
-        let route = MixRoute {
-            music: false,
-            base_gain: 0.48,
-            current_gain: 0.48,
-        };
+    let now = time.elapsed();
+    let mut active = 0;
+    for (entity, voice) in &voices {
+        if voice.expires <= now {
+            // Also expires sounds that never acquire a sink, e.g. with no audio device.
+            commands.entity(entity).despawn();
+        } else {
+            active += 1;
+        }
+    }
+
+    let base_gain = 0.48;
+    let gain = base_gain * settings.effective_sfx_volume();
+    for cue in cues.read() {
+        if active >= MAX_CUE_VOICES || gain <= 0.0001 {
+            continue;
+        }
+        let index = *cue as usize;
+        let duration = AudioCue::PATTERNS[index]
+            .duration()
+            .expect("cues have a finite duration");
         commands.spawn((
-            AudioPlayer(handle),
-            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(route.base_gain)),
-            route,
+            AudioPlayer(bank.clips[index].clone()),
+            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(gain)),
+            CueVoice {
+                expires: now + Duration::from_secs_f32(duration + 1.0),
+            },
+            MixRoute {
+                base_gain,
+                current_gain: gain,
+            },
         ));
+        active += 1;
     }
 }
 
@@ -324,59 +363,52 @@ fn update_mix(
     mut audio: AudioMixQuery,
 ) {
     let dt = time.delta_secs().min(0.1);
-    let (menu_target, race_target, results_target) = if race.finished {
-        (0.0, 0.0, 0.24)
-    } else if frontend.page == Page::Race {
-        (0.0, 0.24, 0.0)
-    } else if frontend.page == Page::Pause {
-        (0.0, 0.14, 0.0)
-    } else {
-        (0.24, 0.0, 0.0)
+    let blend = 1.0 - (-dt * 5.5).exp();
+    let (theme, theme_gain) = match frontend.page {
+        Page::Race | Page::Pause if race.finished => (Pattern::ResultsMusic, 1.0),
+        Page::Race => (Pattern::RaceMusic, 1.0),
+        Page::Pause => (Pattern::RaceMusic, 0.58),
+        _ => (Pattern::MenuMusic, 1.0),
     };
 
     for (mut route, mut playback, sink, music) in &mut audio {
-        let scene_gain = if let Some(track) = music {
-            match track.0 {
-                Pattern::MenuMusic => menu_target,
-                Pattern::RaceMusic => race_target,
-                Pattern::ResultsMusic => results_target,
-                _ => 0.0,
-            }
-        } else {
-            1.0
+        let gain = match music {
+            Some(track) if track.0 == theme => theme_gain * settings.effective_music_volume(),
+            Some(_) => 0.0,
+            None => settings.effective_sfx_volume(),
         };
-        let bus_gain = if route.music {
-            settings.music_gain()
+        let target = route.base_gain * gain;
+        let old_gain = route.current_gain;
+        let new_gain = if settings.muted || (old_gain - target).abs() <= 0.0002 {
+            target
         } else {
-            settings.sfx_gain()
+            old_gain + (target - old_gain) * blend
         };
-        let target = route.base_gain * scene_gain * bus_gain * settings.master_gain();
-        let blend = 1.0 - (-dt * 5.5).exp();
-        route.current_gain += (target - route.current_gain) * blend;
-        let volume = Volume::Linear(route.current_gain);
+        if new_gain != old_gain {
+            route.current_gain = new_gain;
+        }
+        let paused = music.is_some() && target == 0.0 && new_gain == 0.0;
+        let volume = Volume::Linear(new_gain);
         if let Some(mut sink) = sink {
-            sink.set_volume(volume);
-            if route.music && target <= 0.0001 && route.current_gain <= 0.0002 {
-                sink.pause();
-            } else if target > 0.0001 {
-                sink.play();
+            if new_gain != old_gain {
+                sink.set_volume(volume);
             }
-        } else {
+            if music.is_some() && sink.is_paused() != paused {
+                if paused {
+                    sink.pause();
+                } else {
+                    sink.play();
+                }
+            }
+        } else if playback.volume != volume || playback.paused != paused {
             playback.volume = volume;
+            playback.paused = paused;
         }
     }
 }
 
-fn music_sample(pattern: Pattern, seconds: f32) -> f32 {
-    let bpm = match pattern {
-        Pattern::RaceMusic => 116.0,
-        Pattern::ResultsMusic => 96.0,
-        _ => 92.0,
-    };
-    let beat_seconds = 60.0 / bpm;
-    let loop_seconds = beat_seconds * 16.0;
-    let phase = seconds.rem_euclid(loop_seconds);
-    let beat_position = phase / beat_seconds;
+fn music_sample(pattern: Pattern, seconds: f32, beat_seconds: f32) -> f32 {
+    let beat_position = seconds / beat_seconds;
     let beat = beat_position.floor() as usize;
     let beat_phase = beat_position.fract();
     let bar = (beat / 4) % 4;
@@ -420,58 +452,6 @@ fn music_sample(pattern: Pattern, seconds: f32) -> f32 {
         sample += 0.022 * (1.0 - beat_phase / 0.045) * transient;
     }
 
-    // Blend the final 70 ms into the opening samples to hide the loop boundary.
-    let crossfade_seconds = 0.07;
-    let remaining = loop_seconds - phase;
-    if remaining < crossfade_seconds {
-        let weight = 1.0 - remaining / crossfade_seconds;
-        let start = music_sample_unfaded(pattern, remaining);
-        sample = sample * (1.0 - weight) + start * weight;
-    }
-    sample
-}
-
-fn music_sample_unfaded(pattern: Pattern, seconds: f32) -> f32 {
-    // The wrapped call is safe: this helper deliberately omits the crossfade.
-    let bpm = match pattern {
-        Pattern::RaceMusic => 116.0,
-        Pattern::ResultsMusic => 96.0,
-        _ => 92.0,
-    };
-    let beat_seconds = 60.0 / bpm;
-    let beat_position = seconds / beat_seconds;
-    let beat = beat_position.floor() as usize;
-    let bar = (beat / 4) % 4;
-    let progression = if pattern == Pattern::ResultsMusic {
-        [(60_i32, 4_i32), (57, 3), (53, 4), (55, 4)]
-    } else {
-        [(55_i32, 4_i32), (50, 3), (52, 3), (48, 4)]
-    };
-    let chord = progression[bar];
-    let mut sample = 0.0;
-    let beat_phase = beat_position.fract();
-    let chord_pulse = 0.72 + 0.28 * (TAU * beat_phase).sin().max(0.0);
-    for semitones in [0, chord.1, 7] {
-        let hz = midi_hz(chord.0 + semitones + 12);
-        sample += 0.022 * chord_pulse * (TAU * hz * seconds).sin();
-    }
-    let bass_hz = midi_hz(chord.0 - 12);
-    let bass_envelope = (-beat_phase * 5.5).exp();
-    sample += 0.14 * bass_envelope * (TAU * bass_hz * seconds).sin();
-    sample += 0.035 * bass_envelope * (TAU * bass_hz * 2.01 * seconds).sin();
-    let eighth = (beat_position * 2.0).floor() as usize;
-    let eighth_phase = (beat_position * 2.0).fract();
-    let arp = [12, 19, 16, 19, 12, 16, 19, 16][eighth % 8];
-    sample += 0.105 * (-eighth_phase * 7.5).exp() * sine_bell(midi_hz(chord.0 + arp), seconds);
-    if beat.is_multiple_of(2) {
-        let kick = (-beat_phase * 14.0).exp();
-        let kick_hz = 50.0 + 38.0 * (-beat_phase * 9.0).exp();
-        sample += 0.13 * kick * (TAU * kick_hz * beat_phase * beat_seconds).sin();
-    }
-    if beat_phase < 0.045 {
-        let transient = deterministic_noise((beat as u32).wrapping_add(bar as u32 * 31));
-        sample += 0.022 * (1.0 - beat_phase / 0.045) * transient;
-    }
     sample
 }
 
@@ -579,29 +559,15 @@ mod tests {
     }
 
     #[test]
-    fn synth_cues_are_finite_and_music_is_bounded() {
-        for pattern in [
-            Pattern::Confirm,
-            Pattern::MenuMove,
-            Pattern::Boost,
-            Pattern::Guard,
-            Pattern::Bolt,
-            Pattern::Mine,
-            Pattern::Pulse,
-            Pattern::Impact,
-            Pattern::Lap,
-            Pattern::Checkpoint,
-            Pattern::Finish,
-        ] {
-            let decoder = SynthDecoder::new(pattern, 7);
-            let mut count = 0;
-            for sample in decoder {
-                assert!(sample.is_finite());
-                assert!(sample.abs() <= 0.85);
-                count += 1;
-            }
-            assert!(count > 1_000);
-            assert!(count < 60_000);
+    fn rendered_cues_end_and_music_repeats_without_a_jump() {
+        for pattern in AudioCue::PATTERNS {
+            let clip = PcmAudio::render(pattern);
+            let mut decoder = clip.decoder();
+            assert_eq!(decoder.current_span_len(), Some(clip.samples.len()));
+            assert!(decoder.total_duration().is_some());
+            assert!(decoder.all(|sample| sample.is_finite() && sample.abs() <= 0.85));
+            assert_eq!(decoder.next(), None);
+            assert!(clip.samples.iter().any(|sample| sample.abs() > 0.01));
         }
 
         for theme in [
@@ -609,11 +575,20 @@ mod tests {
             Pattern::RaceMusic,
             Pattern::ResultsMusic,
         ] {
-            for frame in 0..10_000 {
-                let sample = music_sample(theme, frame as f32 / SAMPLE_RATE);
-                assert!(sample.is_finite());
-                assert!(sample.abs() <= 0.85);
+            let clip = PcmAudio::render(theme);
+            let mut decoder = clip.decoder();
+            assert_eq!(decoder.current_span_len(), None);
+            assert_eq!(decoder.total_duration(), None);
+            assert_eq!(clip.samples[0], 0.0);
+            assert_eq!(clip.samples[clip.samples.len() - 1], 0.0);
+            assert!(clip.samples.iter().any(|sample| sample.abs() > 0.01));
+            for _ in 0..2 {
+                for &sample in clip.samples.iter() {
+                    assert!(sample.is_finite() && sample.abs() <= 0.85);
+                    assert_eq!(decoder.next(), Some(sample));
+                }
             }
+            assert_eq!(decoder.next(), Some(0.0));
         }
     }
 }

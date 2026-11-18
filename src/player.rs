@@ -1,11 +1,12 @@
 use bevy::{
     input::gamepad::{Gamepad, GamepadAxis, GamepadButton},
+    picking::hover::Hovered,
     prelude::*,
 };
 
 use crate::mechanics::{FlightActions, WeaponKind};
 use crate::race::{MAX_LATERAL, MAX_VERTICAL, MIN_SPEED, PlayerRacer, Racer, race_dt};
-use crate::screens::{FrontEnd, Page};
+use crate::screens::{FrontEnd, Page, RaceOverlayButton};
 
 const THROTTLE: f32 = 29.0;
 const BRAKE: f32 = -38.0;
@@ -17,6 +18,7 @@ pub fn read_flight_actions(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     gamepads: Query<&Gamepad>,
+    overlay: Query<(&Hovered, &Visibility), With<RaceOverlayButton>>,
     frontend: Res<FrontEnd>,
     mut actions: ResMut<FlightActions>,
 ) {
@@ -53,19 +55,25 @@ pub fn read_flight_actions(
         ],
     ) + deadzone(stick_y))
     .clamp(-1.0, 1.0);
-    actions.throttle = axis(
+    let keyboard_throttle = axis(
         &keys,
         [KeyCode::KeyW, KeyCode::ArrowUp],
         [KeyCode::KeyS, KeyCode::ArrowDown],
-    )
-    .max(trigger)
-    .clamp(-1.0, 1.0);
+    );
+    actions.throttle = if keyboard_throttle != 0.0 {
+        keyboard_throttle
+    } else {
+        trigger.clamp(0.0, 1.0)
+    };
     actions.boost_pressed =
         keys.pressed(KeyCode::KeyE) || gamepad.is_some_and(|pad| pad.pressed(GamepadButton::South));
     actions.shield_pressed =
         keys.pressed(KeyCode::KeyQ) || gamepad.is_some_and(|pad| pad.pressed(GamepadButton::East));
     actions.fire_pressed = keys.just_pressed(KeyCode::KeyF)
-        || mouse.just_pressed(MouseButton::Left)
+        || (mouse.just_pressed(MouseButton::Left)
+            && !overlay
+                .iter()
+                .any(|(hovered, visibility)| hovered.get() && *visibility == Visibility::Visible))
         || gamepad.is_some_and(|pad| pad.just_pressed(GamepadButton::West));
     actions.next_weapon_pressed = keys.just_pressed(KeyCode::Tab)
         || gamepad.is_some_and(|pad| pad.just_pressed(GamepadButton::North));

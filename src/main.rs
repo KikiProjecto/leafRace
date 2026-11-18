@@ -163,6 +163,81 @@ mod tests {
         press(&mut app, KeyCode::KeyC);
         assert_mode(&mut app, camera::RaceCameraMode::ThirdPersonBack);
 
+        press(&mut app, KeyCode::KeyS);
+        assert_eq!(
+            app.world().resource::<mechanics::FlightActions>().throttle,
+            -1.0
+        );
+
+        let pause = overlay_button(&mut app, screens::RaceOverlayButton::Pause);
+        let hud = overlay_button(&mut app, screens::RaceOverlayButton::Hud);
+        let hud_panel = app
+            .world_mut()
+            .query_filtered::<Entity, With<hud::RaceHudPanel>>()
+            .single(app.world())
+            .expect("race HUD panel exists");
+        app.world_mut()
+            .entity_mut(hud)
+            .insert(bevy::picking::hover::Hovered(true));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<mechanics::FlightActions>()
+                .fire_pressed
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .reset_all();
+        app.world_mut()
+            .trigger(bevy::ui_widgets::Activate { entity: hud });
+        app.update();
+        assert_eq!(
+            app.world().resource::<screens::FrontEnd>().page,
+            screens::Page::Race
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(hud_panel),
+            Some(&Visibility::Hidden)
+        );
+        app.world_mut()
+            .trigger(bevy::ui_widgets::Activate { entity: hud });
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(hud_panel),
+            Some(&Visibility::Visible)
+        );
+
+        let pause_panel = app
+            .world_mut()
+            .query_filtered::<Entity, With<screens::MenuBackdrop>>()
+            .single(app.world())
+            .expect("pause panel exists");
+        app.world_mut()
+            .trigger(bevy::ui_widgets::Activate { entity: pause });
+        app.update();
+        assert_eq!(
+            app.world().resource::<screens::FrontEnd>().page,
+            screens::Page::Pause
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(pause_panel),
+            Some(&Visibility::Visible)
+        );
+        app.world_mut()
+            .trigger(bevy::ui_widgets::Activate { entity: pause });
+        app.update();
+        assert_eq!(
+            app.world().resource::<screens::FrontEnd>().page,
+            screens::Page::Race
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(pause_panel),
+            Some(&Visibility::Hidden)
+        );
+
         press(&mut app, KeyCode::Escape);
         let paused_distance = app
             .world()
@@ -190,6 +265,15 @@ mod tests {
                 .distance
                 < paused_distance
         );
+    }
+
+    fn overlay_button(app: &mut App, kind: screens::RaceOverlayButton) -> Entity {
+        let world = app.world_mut();
+        world
+            .query::<(Entity, &screens::RaceOverlayButton)>()
+            .iter(world)
+            .find_map(|(entity, button)| (*button == kind).then_some(entity))
+            .expect("race overlay button exists")
     }
 
     fn press(app: &mut App, key: KeyCode) {

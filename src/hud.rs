@@ -16,7 +16,7 @@ struct FinishBanner;
 struct RaceControls;
 
 #[derive(Component)]
-struct RaceHudPanel;
+pub(crate) struct RaceHudPanel;
 
 pub struct HudPlugin;
 
@@ -102,7 +102,7 @@ fn update_hud(
 ) {
     let in_race = frontend.page == Page::Race;
     if let Ok(mut visibility) = panel_visibility.single_mut() {
-        *visibility = if in_race {
+        *visibility = if in_race && frontend.show_race_hud {
             Visibility::Visible
         } else {
             Visibility::Hidden
@@ -164,7 +164,7 @@ fn update_hud(
     }
     if let Ok(mut text) = banner.single_mut() {
         let s = if state.finished {
-            format!("FINISH!\n{} PLACE", ordinal(place))
+            format!("FINISH!\n{place}{} PLACE", ordinal_suffix(place))
         } else {
             String::new()
         };
@@ -174,11 +174,12 @@ fn update_hud(
     }
 }
 
-fn ordinal(place: usize) -> &'static str {
-    match place {
-        1 => "1ST",
-        2 => "2ND",
-        3 => "3RD",
-        _ => "RACE COMPLETE",
+fn ordinal_suffix(place: usize) -> &'static str {
+    match (place % 10, place % 100) {
+        (1, 11) | (2, 12) | (3, 13) => "TH",
+        (1, _) => "ST",
+        (2, _) => "ND",
+        (3, _) => "RD",
+        _ => "TH",
     }
 }

@@ -1,9 +1,12 @@
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::{query::QueryData, system::SystemParam};
 use bevy::input::{
     gamepad::{Gamepad, GamepadButton},
     keyboard::Key,
 };
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::ui::Pressed;
+use bevy::ui_widgets::{Activate, Button};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::audio::{AudioCue, AudioSettings};
@@ -31,6 +34,7 @@ pub enum Page {
 pub struct FrontEnd {
     pub page: Page,
     pub cursor: usize,
+    pub show_race_hud: bool,
     pub camera_orbit: f32,
     pub camera_zoom: f32,
     pub camera_assist: bool,
@@ -51,6 +55,7 @@ impl Default for FrontEnd {
         Self {
             page: Page::Lobby,
             cursor: 0,
+            show_race_hud: true,
             camera_orbit: 0.0,
             camera_zoom: 1.0,
             camera_assist: true,
@@ -74,6 +79,23 @@ pub struct MenuText;
 #[derive(Component)]
 pub struct MenuBackdrop;
 
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RaceOverlayButton {
+    Pause,
+    Hud,
+}
+
+impl RaceOverlayButton {
+    fn label(self, frontend: &FrontEnd) -> &'static str {
+        match self {
+            Self::Pause if frontend.page == Page::Pause => "Resume",
+            Self::Pause => "Pause",
+            Self::Hud if frontend.show_race_hud => "Hide HUD",
+            Self::Hud => "Show HUD",
+        }
+    }
+}
+
 pub struct ScreensPlugin;
 
 const LEAF_NAMES: [&str; 4] = ["SPROUT", "SUNBLOOM", "MOSS", "CLOVER"];
@@ -90,7 +112,7 @@ impl Plugin for ScreensPlugin {
                 Update,
                 (
                     handle_frontend_input.in_set(MenuInput),
-                    render_frontend.after(crate::camera::CameraStep),
+                    (render_frontend, update_race_overlay).after(crate::camera::CameraStep),
                 ),
             );
     }
@@ -128,6 +150,113 @@ fn spawn_frontend(mut commands: Commands) {
             },
         )],
     ));
+
+    for (button, top, label) in [
+        (RaceOverlayButton::Pause, 18, "Pause"),
+        (RaceOverlayButton::Hud, 64, "Hide HUD"),
+    ] {
+        commands
+            .spawn((
+                Button,
+                button,
+                Hovered::default(),
+                Visibility::Hidden,
+                GlobalZIndex(10),
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(18),
+                    top: px(top),
+                    width: px(108),
+                    height: px(40),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(8)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.025, 0.08, 0.09, 0.84)),
+                BorderColor::all(Color::srgba(0.48, 0.91, 0.60, 0.70)),
+                children![(
+                    Pickable::IGNORE,
+                    Text::new(label),
+                    TextFont {
+                        font_size: FontSize::Px(17.0),
+                        ..default()
+                    },
+                    TextColor(Color::srgb(0.91, 0.97, 0.87)),
+                )],
+            ))
+            .observe(activate_race_overlay);
+    }
+}
+
+fn activate_race_overlay(
+    activate: On<Activate>,
+    buttons: Query<&RaceOverlayButton>,
+    mut frontend: ResMut<FrontEnd>,
+    mut audio: MessageWriter<AudioCue>,
+) {
+    match (buttons.get(activate.entity), frontend.page) {
+        (Ok(RaceOverlayButton::Pause), Page::Race) => {
+            frontend.page = Page::Pause;
+            frontend.cursor = 0;
+        }
+        (Ok(RaceOverlayButton::Pause), Page::Pause) => {
+            frontend.page = Page::Race;
+            frontend.cursor = 0;
+        }
+        (Ok(RaceOverlayButton::Hud), Page::Race) => {
+            frontend.show_race_hud = !frontend.show_race_hud;
+        }
+        _ => return,
+    }
+    audio.write(AudioCue::MenuConfirm);
+}
+
+#[derive(QueryData)]
+#[query_data(mutable)]
+struct OverlayButtonData {
+    kind: &'static RaceOverlayButton,
+    children: &'static Children,
+    hovered: &'static Hovered,
+    pressed: Has<Pressed>,
+    visibility: &'static mut Visibility,
+    background: &'static mut BackgroundColor,
+}
+
+fn update_race_overlay(
+    frontend: Res<FrontEnd>,
+    mut buttons: Query<OverlayButtonData>,
+    mut labels: Query<&mut Text>,
+) {
+    for mut button in &mut buttons {
+        let visible = frontend.page == Page::Race
+            || (*button.kind == RaceOverlayButton::Pause && frontend.page == Page::Pause);
+        button.visibility.set_if_neq(if visible {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        });
+        if !visible {
+            continue;
+        }
+        let color = if button.pressed {
+            Color::srgba(0.11, 0.34, 0.22, 0.96)
+        } else if button.hovered.get() {
+            Color::srgba(0.07, 0.23, 0.17, 0.94)
+        } else {
+            Color::srgba(0.025, 0.08, 0.09, 0.84)
+        };
+        button.background.set_if_neq(BackgroundColor(color));
+        let label = button.kind.label(&frontend);
+        for child in button.children {
+            if let Ok(mut text) = labels.get_mut(*child)
+                && **text != label
+            {
+                label.clone_into(&mut text.0);
+            }
+        }
+    }
 }
 
 #[derive(SystemParam)]

@@ -34,7 +34,8 @@ Leaf Race is a small 3D arcade racing game built with Rust and Bevy. Players rid
 | Race | R | Recenter the flight line |
 | Race | C, V | Cycle camera view, toggle camera smoothing |
 | Race | - / + | Adjust camera distance or first-person field of view |
-| Race | Escape | Pause the race |
+| Race | Escape or **Pause** / **Resume** | Open or close the pause menu |
+| Race | **Hide HUD** / **Show HUD** | Toggle the race information panel while flying |
 | Settings | Left / Right | Adjust the selected audio level |
 | Settings | M | Mute or unmute audio |
 
